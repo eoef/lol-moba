@@ -15,7 +15,7 @@ const io = new Server(server, {
 
 const PORT = process.env.PORT || 3000;
 
-// public 폴더와 루트 폴더 모두 지원 (index.html을 어느 위치에 두어도 정상 접속)
+// public 폴더와 루트 폴더 모두 지원
 const publicDir = path.join(__dirname, 'public');
 if (fs.existsSync(publicDir)) {
   app.use(express.static(publicDir));
@@ -32,21 +32,46 @@ app.get('/', (req, res) => {
   const rootIndex = path.join(__dirname, 'index.html');
   if (fs.existsSync(publicIndex)) return res.sendFile(publicIndex);
   if (fs.existsSync(rootIndex)) return res.sendFile(rootIndex);
-  res.status(404).send('index.html 파일을 찾을 수 없습니다. public/index.html 또는 루트 폴더에 넣어주세요.');
+  res.status(404).send('index.html 파일을 찾을 수 없습니다.');
 });
 
 // =========================================================================
-// 실시간 멀티플레이 방 관리 및 전투 패킷 중계
+// 실시간 멀티플레이 방 관리 및 커스텀 규칙 / 전투 패킷 중계
 // =========================================================================
+const DEFAULT_SETTINGS = {
+  mapId: 'rift',      // 'rift' | 'aram' | 'arena'
+  noTurrets: false,   // 포탑 제거 모드
+  hpMult: 1.0,        // 체력 배율 (0.5 ~ 3.0)
+  dmgMult: 1.0,       // 데미지 배율 (0.5 ~ 2.0)
+  spdMult: 1.0,       // 이동속도 배율 (0.7 ~ 1.6)
+  cdMult: 1.0,        // 쿨타임 배율 (1.0 표준 / 0.5 빠름 / 0.25 우르프)
+  startGold: 800      // 시작 골드 (500 ~ 15000)
+};
+
 const rooms = {};
 
+function normalizeSettings(raw = {}) {
+  const validMaps = ['rift', 'aram', 'arena'];
+  return {
+    mapId: validMaps.includes(raw.mapId) ? raw.mapId : 'rift',
+    noTurrets: !!raw.noTurrets,
+    hpMult: Math.min(3.0, Math.max(0.5, Number(raw.hpMult) || 1.0)),
+    dmgMult: Math.min(2.5, Math.max(0.5, Number(raw.dmgMult) || 1.0)),
+    spdMult: Math.min(1.8, Math.max(0.6, Number(raw.spdMult) || 1.0)),
+    cdMult: Math.min(1.5, Math.max(0.2, Number(raw.cdMult) || 1.0)),
+    startGold: Math.min(20000, Math.max(500, Number(raw.startGold) || 800))
+  };
+}
+
 function sanitizeRoomForClient(room) {
+  const cleanSettings = normalizeSettings(room.settings || DEFAULT_SETTINGS);
   return {
     code: room.code,
     hostId: room.hostId,
-    started: room.started,
-    noTurrets: !!room.noTurrets,
-    members: room.members
+    started: !!room.started,
+    noTurrets: !!cleanSettings.noTurrets,
+    settings: cleanSettings,
+    members: room.members || {}
   };
 }
 
@@ -64,7 +89,6 @@ function removeUserFromRoom(socket, code, userId) {
     return;
   }
 
-  // 방장이 나갔다면 남은 사람 중 첫 번째 플레이어에게 방장 위임
   if (room.hostId === userId) {
     room.hostId = remainingHumans[0].id;
   }
@@ -78,7 +102,7 @@ io.on('connection', (socket) => {
   let joinedUserId = null;
 
   // 1. 새 온라인 방 생성
-  socket.on('createRoom', ({ code, userId, member }, ack) => {
+  socket.on('createRoom', ({ code, userId, member, settings }, ack) => {
     const cleanCode = String(code || '').trim().toUpperCase();
     if (!cleanCode || !userId || !member) {
       if (typeof ack === 'function') ack({ ok: false, error: '잘못된 방 생성 요청입니다.' });
@@ -93,7 +117,7 @@ io.on('connection', (socket) => {
       code: cleanCode,
       hostId: userId,
       started: false,
-      noTurrets: false,
+      settings: normalizeSettings(settings || DEFAULT_SETTINGS),
       members: {
         [userId]: { ...member, id: userId, team: 'blue', isBot: false }
       }
@@ -114,14 +138,14 @@ io.on('connection', (socket) => {
     const room = rooms[cleanCode];
     if (!room) {
       if (typeof ack === 'function') {
-        ack({ ok: false, error: `방 [${cleanCode}]을 찾을 수 없습니다. 초대 코드를 다시 확인해 주세요.` });
+        ack({ ok: false, error: `방 [${cleanCode}]을 찾을 수 없습니다. 코드를 다시 확인해 주세요.` });
       }
       return;
     }
 
     if (room.started) {
       if (typeof ack === 'function') {
-        ack({ ok: false, error: `방 [${cleanCode}]은 이미 게임이 시작되었습니다.` });
+        ack({ ok: false, error: `방 [${cleanCode}]은 이미 게임이 진행 중입니다.` });
       }
       return;
     }
@@ -130,7 +154,6 @@ io.on('connection', (socket) => {
       removeUserFromRoom(socket, joinedCode, joinedUserId);
     }
 
-    // 인원이 적은 팀으로 자동 배정 (1v1이면 방장은 블루, 친구는 자동으로 레드팀!)
     const allMembers = Object.values(room.members);
     const blueCount = allMembers.filter((m) => m.team === 'blue').length;
     const redCount = allMembers.filter((m) => m.team === 'red').length;
@@ -153,7 +176,7 @@ io.on('connection', (socket) => {
     if (typeof ack === 'function') ack({ ok: true, room: payload });
   });
 
-  // 3. 챔피언 / 룬 / 스펠 / 팀 / 준비 상태 변경 동기화
+  // 3. 챔피언 / 룬 / 스펠 / 팀 / 준비 상태 변경
   socket.on('updateMember', ({ code, userId, member }) => {
     const room = rooms[code];
     if (!room || !room.members[userId] || !member) return;
@@ -169,20 +192,20 @@ io.on('connection', (socket) => {
     io.to(code).emit('roomUpdate', sanitizeRoomForClient(room));
   });
 
-  // 4-1. 커스텀 방 규칙 변경 (포탑 제거 모드 등 - 방장 전용)
-  socket.on('updateRoomSettings', ({ code, userId, noTurrets }) => {
+  // 5. 커스텀 방 상세 규칙 변경 (맵·포탑·HP·데미지·속도·쿨타임·시작골드 - 방장 전용)
+  socket.on('updateRoomSettings', ({ code, userId, settings, noTurrets }) => {
     const room = rooms[code];
     if (!room || room.hostId !== userId) return;
-    room.noTurrets = !!noTurrets;
+    const merged = {
+      ...room.settings,
+      ...(settings || {}),
+      ...(typeof noTurrets === 'boolean' ? { noTurrets } : {})
+    };
+    room.settings = normalizeSettings(merged);
     io.to(code).emit('roomUpdate', sanitizeRoomForClient(room));
-    io.to(code).emit('systemNotice', {
-      message: room.noTurrets
-        ? '🔥 방장이 [포탑 제거 모드]를 활성화했습니다!'
-        : '🏰 방장이 [표준 포탑 모드]로 변경했습니다.'
-    });
   });
 
-  // 4-2. AI 봇 및 플레이어 추방 (방장 전용)
+  // 6. AI 봇 및 플레이어 추방 (방장 전용)
   socket.on('kickMember', ({ code, userId, targetId }) => {
     const room = rooms[code];
     if (!room || room.hostId !== userId || !targetId || targetId === userId) return;
@@ -196,17 +219,21 @@ io.on('connection', (socket) => {
     io.to(code).emit('systemNotice', { message: `🚫 ${kickedName}님이 방장에 의해 추방되었습니다.` });
   });
 
-  // 5. 매치 시작 (방장 전용)
+  // 7. 매치 시작 (방장 전용)
   socket.on('startMatch', ({ code, userId }) => {
     const room = rooms[code];
     if (!room || room.hostId !== userId) return;
     room.started = true;
     const roster = Object.values(room.members);
     io.to(code).emit('roomUpdate', sanitizeRoomForClient(room));
-    io.to(code).emit('startMatch', { roster, noTurrets: !!room.noTurrets });
+    io.to(code).emit('startMatch', {
+      roster,
+      noTurrets: !!room.settings.noTurrets,
+      settings: room.settings
+    });
   });
 
-  // 6. 방 나가기
+  // 8. 방 나가기
   socket.on('leaveRoom', ({ code, userId }) => {
     removeUserFromRoom(socket, code, userId);
     if (joinedCode === code) {
@@ -215,13 +242,13 @@ io.on('connection', (socket) => {
     }
   });
 
-  // 7. 인게임 실시간 위치·스킬·데미지·포탑·핑·채팅 중계
+  // 9. 인게임 실시간 패킷 중계
   socket.on('gamePacket', ({ code, packet }) => {
     if (!code || !packet) return;
     socket.to(code).emit('gamePacket', packet);
   });
 
-  // 8. 브라우저 종료 / 연결 끊김 처리
+  // 10. 연결 종료 처리
   socket.on('disconnect', () => {
     if (joinedCode && joinedUserId) {
       removeUserFromRoom(socket, joinedCode, joinedUserId);
